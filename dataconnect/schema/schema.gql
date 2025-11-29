@@ -1,0 +1,58 @@
+type User @table {
+  email: String!
+  displayName: String!
+  userType: String!
+  createdAt: Timestamp!
+  photoUrl: String
+  companyName: String
+}
+
+type Company @table {
+  name: String!
+  createdAt: Timestamp!
+  description: String
+  websiteUrl: String
+  industry: String
+}
+
+type JobPosting @table {
+  title: String!
+  description: String!
+  company: Company!
+  status: String!
+  createdAt: Timestamp!
+  requiredSkills: [String]
+  salaryRange: String
+  location: String
+  employmentType: String
+}
+
+type Application @table {
+  candidate: User!
+  jobPosting: JobPosting!
+  status: String!
+  createdAt: Timestamp!
+  resumeUrl: String
+  coverLetterUrl: String
+}
+
+type InterviewStage @table {
+  jobPosting: JobPosting!
+  name: String!
+  order: Int!
+  createdAt: Timestamp!
+  description: String
+  durationEstimate: String
+}
+
+type Assessment @table {
+  name: String!
+  description: String!
+  interviewStage: InterviewStage!
+  application: Application!
+  status: String!
+  createdAt: Timestamp!
+  solutionUrl: String
+  score: Int
+  feedback: String
+}
