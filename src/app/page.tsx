@@ -26,12 +26,19 @@ export default function Home() {
   // Helper to get interview session document reference
   const getInterviewSessionDoc = () => {
     if (!user || !sessionDocId) return null;
-    return doc(db, "users", user.uid, "interview_session", sessionDocId);
+    return doc(db, "users", user.uid, "sessions", sessionDocId);
+  };
+
+  // Helper to get events collection reference
+  const getEventsCollectionRef = () => {
+    if (!user || !sessionDocId) return null;
+    return collection(db, "users", user.uid, "sessions", sessionDocId, "events");
   };
   // Cooldown for suspicious detection
   const cooldownRef = useRef<number>(0);
   const COOLDOWN_MS = 2000; // 2 seconds
   const BLINK_NO_DETECT_MS = 20000; // Non-blinking time limit (20 seconds)
+  const GRACE_PERIOD_MS = 5000; // 5 seconds grace period after interview starts
   const [user, setUser] = useState<User | null>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -53,6 +60,8 @@ export default function Home() {
     if (interviewStarted) {
       blinkWindowStartRef.current = Date.now();
       blinkTimesRef.current = [];
+      // Set cooldown for grace period (no detection for 5 seconds)
+      cooldownRef.current = Date.now() + GRACE_PERIOD_MS;
     } else {
       blinkWindowStartRef.current = null;
       blinkTimesRef.current = [];
@@ -154,24 +163,19 @@ export default function Home() {
                           ]);
                           (async () => {
                             const sessionRef = getInterviewSessionDoc();
+                            const eventsRef = getEventsCollectionRef();
                             if (sessionRef) {
                               const docSnap = await getDoc(sessionRef);
                               if (!docSnap.exists()) {
                                 await setDoc(sessionRef, {
                                   sessionId: sessionDocId,
-                                  startTime: Date.now(),
-                                  events: [
-                                    { reason: "Yawn detected", timestamp: Date.now() }
-                                  ]
+                                  startTime: Date.now()
                                 });
-                              } else {
-                                const data = docSnap.data();
-                                const events = Array.isArray(data.events) ? data.events : [];
-                                await updateDoc(sessionRef, {
-                                  events: [
-                                    ...events,
-                                    { reason: "Yawn detected", timestamp: Date.now() }
-                                  ]
+                              }
+                              if (eventsRef) {
+                                await addDoc(eventsRef, {
+                                  reason: "Yawn detected",
+                                  timestamp: Date.now()
                                 });
                               }
                             }
@@ -251,29 +255,22 @@ export default function Home() {
               });
               (async () => {
                 if (!user || !sessionDocId) return;
-                const { doc, getDoc, setDoc, updateDoc } = await import("firebase/firestore");
-                const sessionRef = doc(db, "users", user.uid, "interview_session", sessionDocId);
+                const { doc, getDoc, setDoc, addDoc, collection } = await import("firebase/firestore");
+                const sessionRef = doc(db, "users", user.uid, "sessions", sessionDocId);
+                const eventsRef = collection(db, "users", user.uid, "sessions", sessionDocId, "events");
                 const docSnap = await getDoc(sessionRef);
                 if (!docSnap.exists()) {
                   await setDoc(sessionRef, {
                     sessionId: sessionDocId,
-                    startTime: Date.now(),
-                    events: [
-                      { reason: "User might not be real (no blink detected in first 10s)", timestamp: Date.now() }
-                    ]
+                    startTime: Date.now()
                   });
-                } else {
-                  const data = docSnap.data();
-                  const events = Array.isArray(data.events) ? data.events : [];
-                  // Only add if not already present in Firestore
-                  if (!events.some((e: any) => e.reason === "User might not be real (no blink detected in first 10s)")) {
-                    await updateDoc(sessionRef, {
-                      events: [
-                        ...events,
-                        { reason: "User might not be real (no blink detected in first 10s)", timestamp: Date.now() }
-                      ]
-                    });
-                  }
+                }
+                // Add event as a separate document
+                if (eventsRef) {
+                  await addDoc(eventsRef, {
+                    reason: "User might not be real (no blink detected in first 10s)",
+                    timestamp: Date.now()
+                  });
                 }
                 userNotRealSentRef.current = true;
               })();
@@ -314,7 +311,7 @@ export default function Home() {
         const centerX = ctx.canvas.width / 2;
         const centerY = ctx.canvas.height / 2;
         const radius = Math.min(ctx.canvas.width, ctx.canvas.height) * 0.32;
-        ctx.globalAlpha = 0.22;
+        ctx.globalAlpha = 0.7;
         ctx.beginPath();
         ctx.arc(centerX, centerY, radius, 0, 2 * Math.PI);
         ctx.strokeStyle = "#FFD3D5";
@@ -446,7 +443,7 @@ export default function Home() {
             // For left eye: upper = 159, lower = 145
             // For right eye: upper = 386, lower = 374
             let eyeUpReason = "";
-            const gazeSensitivity = 0.75; // Change this value to adjust all thresholds
+            const gazeSensitivity = 0.7; // Change this value to adjust all thresholds
             const leftEyeUpper = landmarks[159];
             const leftEyeLower = landmarks[145];
             const rightEyeUpper = landmarks[386];
@@ -744,7 +741,8 @@ export default function Home() {
                   setInterviewStarted(false);
                   // Mark session end in Firestore
                   if (user && sessionDocId) {
-                    const sessionRef = doc(db, "users", user.uid, "interview_session", sessionDocId);
+                    const sessionRef = doc(db, "users", user.uid, "sessions", sessionDocId);
+                    const eventsRef = collection(db, "users", user.uid, "sessions", sessionDocId, "events");
                     await updateDoc(sessionRef, {
                       endTime: Date.now(),
                     });
@@ -767,7 +765,7 @@ export default function Home() {
                   setInterviewStarted(true);
                   // Create new session in Firestore
                   if (user) {
-                    const sessionRef = doc(db, "users", user.uid, "interview_session", newSessionId);
+                    const sessionRef = doc(db, "users", user.uid, "sessions", newSessionId);
                     await setDoc(sessionRef, {
                       sessionId: newSessionId,
                       startTime: Date.now(),
