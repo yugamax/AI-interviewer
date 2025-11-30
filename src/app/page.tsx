@@ -7,7 +7,7 @@ import type { User } from "firebase/auth";
 import { onAuthStateChanged } from "firebase/auth";
 import { auth } from "@/lib/firebase";
 import { db } from "@/lib/firebase";
-import { collection, addDoc } from "firebase/firestore";
+import { collection, addDoc, doc, setDoc, getDoc, updateDoc } from "firebase/firestore";
 
 export default function Home() {
         // Blink detection state
@@ -21,9 +21,10 @@ export default function Home() {
     const [sessionId, setSessionId] = useState<string>("");
     const [sessionDocId, setSessionDocId] = useState<string>("");
     // Helper to get user events collection
-    const getUserEventsCollection = () => {
+    // Helper to get interview session document reference
+    const getInterviewSessionDoc = () => {
       if (!user || !sessionDocId) return null;
-      return collection(db, "users", user.uid, "sessions", sessionDocId, "suspicious_events");
+      return doc(db, "users", user.uid, "interview_session", sessionDocId);
     };
     // Cooldown for suspicious detection
     const cooldownRef = useRef<number>(0);
@@ -185,11 +186,30 @@ export default function Home() {
                 ];
               });
               (async () => {
-                const col = getUserEventsCollection();
-                if (col) {
-                  await addDoc(col, {
-                    reason: "User might not be real (no blink detected in first 10s)",
-                    timestamp: Date.now(),
+                                console.log('Uploading blink suspicious event to Firestore', { sessionDocId, user });
+                                console.log('Uploading no face suspicious event to Firestore', { sessionDocId, user });
+                                console.log('Uploading gaze suspicious event to Firestore', { sessionDocId, user });
+                                console.log('Uploading multiple faces suspicious event to Firestore', { sessionDocId, user });
+                if (!user || !sessionDocId) return;
+                const { doc, getDoc, setDoc, updateDoc } = await import("firebase/firestore");
+                const sessionRef = doc(db, "users", user.uid, "interview_session", sessionDocId);
+                const docSnap = await getDoc(sessionRef);
+                if (!docSnap.exists()) {
+                  await setDoc(sessionRef, {
+                    sessionId: sessionDocId,
+                    startTime: Date.now(),
+                    events: [
+                      { reason: "User might not be real (no blink detected in first 10s)", timestamp: Date.now() }
+                    ]
+                  });
+                } else {
+                  const data = docSnap.data();
+                  const events = Array.isArray(data.events) ? data.events : [];
+                  await updateDoc(sessionRef, {
+                    events: [
+                      ...events,
+                      { reason: "User might not be real (no blink detected in first 10s)", timestamp: Date.now() }
+                    ]
                   });
                 }
               })();
@@ -238,12 +258,27 @@ export default function Home() {
               ...prev
             ]);
             (async () => {
-              const col = getUserEventsCollection();
-              if (col) {
-                await addDoc(col, {
-                  reason: "No face detected for 5 seconds",
-                  timestamp: Date.now(),
-                });
+              const sessionRef = getInterviewSessionDoc();
+              if (sessionRef) {
+                const docSnap = await getDoc(sessionRef);
+                if (!docSnap.exists()) {
+                  await setDoc(sessionRef, {
+                    sessionId: sessionDocId,
+                    startTime: Date.now(),
+                    events: [
+                      { reason: "No face detected for 5 seconds", timestamp: Date.now() }
+                    ]
+                  });
+                } else {
+                  const data = docSnap.data();
+                  const events = Array.isArray(data.events) ? data.events : [];
+                  await updateDoc(sessionRef, {
+                    events: [
+                      ...events,
+                      { reason: "No face detected for 5 seconds", timestamp: Date.now() }
+                    ]
+                  });
+                }
               }
             })();
             cooldownRef.current = Date.now() + COOLDOWN_MS;
@@ -355,12 +390,27 @@ export default function Home() {
               ...prev
             ]);
             (async () => {
-              const col = getUserEventsCollection();
-              if (col) {
-                await addDoc(col, {
-                  reason,
-                  timestamp: Date.now(),
-                });
+              const sessionRef = getInterviewSessionDoc();
+              if (sessionRef) {
+                const docSnap = await getDoc(sessionRef);
+                if (!docSnap.exists()) {
+                  await setDoc(sessionRef, {
+                    sessionId: sessionDocId,
+                    startTime: Date.now(),
+                    events: [
+                      { reason, timestamp: Date.now() }
+                    ]
+                  });
+                } else {
+                  const data = docSnap.data();
+                  const events = Array.isArray(data.events) ? data.events : [];
+                  await updateDoc(sessionRef, {
+                    events: [
+                      ...events,
+                      { reason, timestamp: Date.now() }
+                    ]
+                  });
+                }
               }
             })();
             cooldownRef.current = Date.now() + COOLDOWN_MS;
@@ -393,13 +443,27 @@ export default function Home() {
             // Take screenshot
             const screenshot = canvasRef.current?.toDataURL();
             (async () => {
-              const col = getUserEventsCollection();
-              if (col) {
-                await addDoc(col, {
-                  reason: "Multiple faces detected",
-                  screenshot,
-                  timestamp: Date.now(),
-                });
+              const sessionRef = getInterviewSessionDoc();
+              if (sessionRef) {
+                const docSnap = await getDoc(sessionRef);
+                if (!docSnap.exists()) {
+                  await setDoc(sessionRef, {
+                    sessionId: sessionDocId,
+                    startTime: Date.now(),
+                    events: [
+                      { reason: "Multiple faces detected", screenshot, timestamp: Date.now() }
+                    ]
+                  });
+                } else {
+                  const data = docSnap.data();
+                  const events = Array.isArray(data.events) ? data.events : [];
+                  await updateDoc(sessionRef, {
+                    events: [
+                      ...events,
+                      { reason: "Multiple faces detected", screenshot, timestamp: Date.now() }
+                    ]
+                  });
+                }
               }
             })();
             lastScreenshotSentRef.current = Date.now();
@@ -528,8 +592,8 @@ export default function Home() {
                   setInterviewStarted(false);
                   // Mark session end in Firestore
                   if (user && sessionDocId) {
-                    const sessionRef = (await import("firebase/firestore")).doc(db, "users", user.uid, "sessions", sessionDocId);
-                    await (await import("firebase/firestore")).updateDoc(sessionRef, {
+                    const sessionRef = doc(db, "users", user.uid, "interview_session", sessionDocId);
+                    await updateDoc(sessionRef, {
                       endTime: Date.now(),
                     });
                   }
@@ -544,18 +608,19 @@ export default function Home() {
                   // Create new sessionId and reset log
                   const newSessionId = Math.random().toString(36).substring(2, 12) + Date.now();
                   setSessionId(newSessionId);
+                  setSessionDocId(newSessionId); // Ensure sessionDocId is set immediately
                   setActivityLog([]);
                   // Start cooldown at interview start (3 seconds, no detection)
                   cooldownRef.current = Date.now() + 3000;
                   setInterviewStarted(true);
                   // Create new session in Firestore
                   if (user) {
-                    const sessionsCol = collection(db, "users", user.uid, "sessions");
-                    const docRef = await (await import("firebase/firestore")).addDoc(sessionsCol, {
+                    const sessionRef = doc(db, "users", user.uid, "interview_session", newSessionId);
+                    await setDoc(sessionRef, {
                       sessionId: newSessionId,
                       startTime: Date.now(),
+                      events: []
                     });
-                    setSessionDocId(docRef.id);
                   }
                 }}
                 className="mt-6 px-8 py-2 rounded-full font-bold text-base transition-colors bg-gradient-to-r from-[#540863] to-[#92487A] text-[#FFD3D5] shadow hover:scale-105 duration-150"
