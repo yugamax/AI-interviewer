@@ -329,13 +329,13 @@ export default function Home() {
         if (faceCount === 0) {
           if (
             Date.now() - lastFaceTime > 5000 &&
-            lastReasonRef.current !== "No face detected for 5 seconds" &&
+            lastReasonRef.current !== "No face detected" &&
             Date.now() > cooldownRef.current
           ) {
-            setSuspicious("No face detected for 5 seconds");
-            lastReasonRef.current = "No face detected for 5 seconds";
+            setSuspicious("No face detected");
+            lastReasonRef.current = "No face detected";
             setActivityLog((prev) => [
-              { reason: "No face detected for 5 seconds", timestamp: Date.now() },
+              { reason: "No face detected", timestamp: Date.now() },
               ...prev
             ]);
             (async () => {
@@ -347,7 +347,7 @@ export default function Home() {
                     sessionId: sessionDocId,
                     startTime: Date.now(),
                     events: [
-                      { reason: "No face detected for 5 seconds", timestamp: Date.now() }
+                      { reason: "No face detected", timestamp: Date.now() }
                     ]
                   });
                 } else {
@@ -356,7 +356,7 @@ export default function Home() {
                   await updateDoc(sessionRef, {
                     events: [
                       ...events,
-                      { reason: "No face detected for 5 seconds", timestamp: Date.now() }
+                      { reason: "No face detected", timestamp: Date.now() }
                     ]
                   });
                 }
@@ -366,7 +366,7 @@ export default function Home() {
           }
         } else {
           setLastFaceTime(Date.now());
-          if (lastReasonRef.current === "No face detected for 5 seconds") {
+          if (lastReasonRef.current === "No face detected") {
             lastReasonRef.current = "";
           }
         }
@@ -575,7 +575,7 @@ export default function Home() {
           ) {
             setSuspicious(reason);
           }
-          else if (!reason && lastReasonRef.current && lastReasonRef.current !== "No face detected for 5 seconds") {
+          else if (!reason && lastReasonRef.current && lastReasonRef.current !== "No face detected") {
             setSuspicious("");
             lastReasonRef.current = "";
           }
