@@ -8,32 +8,38 @@ import { db } from "@/lib/firebase";
 import { collection, addDoc, doc, setDoc, getDoc, updateDoc } from "firebase/firestore";
 
 export default function Home() {
-          const verticalGazeLostRef = useRef<number | null>(null);
-        // Blink detection state
-        const blinkTimesRef = useRef<number[]>([]); // timestamps of blinks
-        const lastBlinkStateRef = useRef<boolean>(false); // true if eyes closed last frame
-        const blinkWindowStartRef = useRef<number | null>(null); // start time for blink window
-        const BLINK_EAR_THRESH = 0.3;
-      // Track eye gaze start time
-      const verticalGazeStartRef = useRef<{ direction: string; start: number } | null>(null);
-      const horizontalGazeStartRef = useRef<{ direction: string; start: number } | null>(null);
-    const [activityLog, setActivityLog] = useState<Array<{ reason: string; timestamp: number }>>([]);
-    const [sessionId, setSessionId] = useState<string>("");
-    const [sessionDocId, setSessionDocId] = useState<string>("");
-    // Helper to get user events collection
-    // Helper to get interview session document reference
-    const getInterviewSessionDoc = () => {
-      if (!user || !sessionDocId) return null;
-      return doc(db, "users", user.uid, "interview_session", sessionDocId);
-    };
-    // Cooldown for suspicious detection
-    const cooldownRef = useRef<number>(0);
-    const COOLDOWN_MS = 2000; // 2 seconds
-    const BLINK_NO_DETECT_MS = 20000; // Non-blinking time limit (20 seconds)
+  // Track if "User might not be real" has already been sent to Firestore for this session
+  const userNotRealSentRef = useRef<boolean>(false);
+  const verticalGazeLostRef = useRef<number | null>(null);
+  // Blink detection state
+  const blinkTimesRef = useRef<number[]>([]); // timestamps of blinks
+  const lastBlinkStateRef = useRef<boolean>(false); // true if eyes closed last frame
+  const blinkWindowStartRef = useRef<number | null>(null); // start time for blink window
+  const BLINK_EAR_THRESH = 0.3;
+  // Track eye gaze start time
+  const verticalGazeStartRef = useRef<{ direction: string; start: number } | null>(null);
+  const horizontalGazeStartRef = useRef<{ direction: string; start: number } | null>(null);
+  const [activityLog, setActivityLog] = useState<Array<{ reason: string; timestamp: number }>>([]);
+  const [sessionId, setSessionId] = useState<string>("");
+  const [sessionDocId, setSessionDocId] = useState<string>("");
+  // Helper to get user events collection
+  // Helper to get interview session document reference
+  const getInterviewSessionDoc = () => {
+    if (!user || !sessionDocId) return null;
+    return doc(db, "users", user.uid, "interview_session", sessionDocId);
+  };
+  // Cooldown for suspicious detection
+  const cooldownRef = useRef<number>(0);
+  const COOLDOWN_MS = 2000; // 2 seconds
+  const BLINK_NO_DETECT_MS = 20000; // Non-blinking time limit (20 seconds)
   const [user, setUser] = useState<User | null>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [interviewStarted, setInterviewStarted] = useState(false);
+  // Reset userNotRealSentRef when interview restarts
+  useEffect(() => {
+    if (!interviewStarted) userNotRealSentRef.current = false;
+  }, [interviewStarted]);
   const [suspicious, setSuspicious] = useState<string>("");
   const [lastFaceTime, setLastFaceTime] = useState(Date.now());
   const lastReasonRef = useRef<string>("");
@@ -227,9 +233,12 @@ export default function Home() {
             t >= interviewStart && t <= interviewStart + 10000
           );
           if (!blinkInFirst10s) {
-            if (lastReasonRef.current !== "No blink detected in first 10s") {
+            if (
+              lastReasonRef.current !== "No blink detected in first 10s" &&
+              Date.now() > cooldownRef.current &&
+              !userNotRealSentRef.current
+            ) {
               lastReasonRef.current = "No blink detected in first 10s";
-              //setSuspicious("User might not be real (no blink detected in first 10s)");
               setActivityLog((prev) => {
                 // Only add if not already present
                 if (prev.some(item => item.reason === "User might not be real (no blink detected in first 10s)")) {
@@ -241,10 +250,6 @@ export default function Home() {
                 ];
               });
               (async () => {
-                                // console.log('Uploading blink suspicious event to Firestore', { sessionDocId, user });
-                                // console.log('Uploading no face suspicious event to Firestore', { sessionDocId, user });
-                                // console.log('Uploading gaze suspicious event to Firestore', { sessionDocId, user });
-                                // console.log('Uploading multiple faces suspicious event to Firestore', { sessionDocId, user });
                 if (!user || !sessionDocId) return;
                 const { doc, getDoc, setDoc, updateDoc } = await import("firebase/firestore");
                 const sessionRef = doc(db, "users", user.uid, "interview_session", sessionDocId);
@@ -260,14 +265,19 @@ export default function Home() {
                 } else {
                   const data = docSnap.data();
                   const events = Array.isArray(data.events) ? data.events : [];
-                  await updateDoc(sessionRef, {
-                    events: [
-                      ...events,
-                      { reason: "User might not be real (no blink detected in first 10s)", timestamp: Date.now() }
-                    ]
-                  });
+                  // Only add if not already present in Firestore
+                  if (!events.some((e: any) => e.reason === "User might not be real (no blink detected in first 10s)")) {
+                    await updateDoc(sessionRef, {
+                      events: [
+                        ...events,
+                        { reason: "User might not be real (no blink detected in first 10s)", timestamp: Date.now() }
+                      ]
+                    });
+                  }
                 }
+                userNotRealSentRef.current = true;
               })();
+              cooldownRef.current = Date.now() + COOLDOWN_MS;
             }
           }
         } else if (
