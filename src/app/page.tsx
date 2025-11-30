@@ -1,5 +1,3 @@
-
-
 "use client";
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
@@ -10,13 +8,15 @@ import { db } from "@/lib/firebase";
 import { collection, addDoc, doc, setDoc, getDoc, updateDoc } from "firebase/firestore";
 
 export default function Home() {
+          const verticalGazeLostRef = useRef<number | null>(null);
         // Blink detection state
         const blinkTimesRef = useRef<number[]>([]); // timestamps of blinks
         const lastBlinkStateRef = useRef<boolean>(false); // true if eyes closed last frame
         const blinkWindowStartRef = useRef<number | null>(null); // start time for blink window
         const BLINK_EAR_THRESH = 0.3;
       // Track eye gaze start time
-      const eyeGazeStartRef = useRef<{ direction: string; start: number } | null>(null);
+      const verticalGazeStartRef = useRef<{ direction: string; start: number } | null>(null);
+      const horizontalGazeStartRef = useRef<{ direction: string; start: number } | null>(null);
     const [activityLog, setActivityLog] = useState<Array<{ reason: string; timestamp: number }>>([]);
     const [sessionId, setSessionId] = useState<string>("");
     const [sessionDocId, setSessionDocId] = useState<string>("");
@@ -29,6 +29,7 @@ export default function Home() {
     // Cooldown for suspicious detection
     const cooldownRef = useRef<number>(0);
     const COOLDOWN_MS = 2000; // 2 seconds
+    const BLINK_NO_DETECT_MS = 20000; // Non-blinking time limit (20 seconds)
   const [user, setUser] = useState<User | null>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -117,6 +118,60 @@ export default function Home() {
       });
 
       faceMeshRef.current.onResults((results: any) => {
+                        // --- YAWN DETECTION ---
+                        // Use mouth landmarks: 13 (upper lip), 14 (lower lip), 78 (left mouth corner), 308 (right mouth corner)
+                        let yawnDetected = false;
+                        if (results.multiFaceLandmarks.length > 0) {
+                          const landmarks = results.multiFaceLandmarks[0];
+                          const upperLip = landmarks[13];
+                          const lowerLip = landmarks[14];
+                          const leftMouth = landmarks[78];
+                          const rightMouth = landmarks[308];
+                          const mouthOpenDist = Math.hypot(upperLip.x - lowerLip.x, upperLip.y - lowerLip.y);
+                          const mouthWidth = Math.hypot(leftMouth.x - rightMouth.x, leftMouth.y - rightMouth.y);
+                          // Yawn threshold: mouth open very wide compared to mouth width
+                          if (mouthOpenDist / mouthWidth > 0.6) {
+                            yawnDetected = true;
+                          }
+                        }
+                        // Only log yawn if detected, not already logged recently, and cooldown is not active
+                        if (
+                          yawnDetected &&
+                          lastReasonRef.current !== "Yawn detected" &&
+                          Date.now() > cooldownRef.current
+                        ) {
+                          setSuspicious("Yawn detected");
+                          lastReasonRef.current = "Yawn detected";
+                          setActivityLog((prev) => [
+                            { reason: "Yawn detected", timestamp: Date.now() },
+                            ...prev
+                          ]);
+                          (async () => {
+                            const sessionRef = getInterviewSessionDoc();
+                            if (sessionRef) {
+                              const docSnap = await getDoc(sessionRef);
+                              if (!docSnap.exists()) {
+                                await setDoc(sessionRef, {
+                                  sessionId: sessionDocId,
+                                  startTime: Date.now(),
+                                  events: [
+                                    { reason: "Yawn detected", timestamp: Date.now() }
+                                  ]
+                                });
+                              } else {
+                                const data = docSnap.data();
+                                const events = Array.isArray(data.events) ? data.events : [];
+                                await updateDoc(sessionRef, {
+                                  events: [
+                                    ...events,
+                                    { reason: "Yawn detected", timestamp: Date.now() }
+                                  ]
+                                });
+                              }
+                            }
+                          })();
+                          cooldownRef.current = Date.now() + COOLDOWN_MS;
+                        }
                 // --- BLINK DETECTION ---
                 // Use left eye (landmarks 33, 133, 159, 145) and right eye (263, 362, 386, 374)
                 // EAR = (||p2-p6|| + ||p3-p5||) / (2 * ||p1-p4||)
@@ -164,7 +219,7 @@ export default function Home() {
         if (
           interviewStarted &&
           blinkWindowStartRef.current !== null &&
-          Date.now() - blinkWindowStartRef.current > 10000
+          Date.now() - blinkWindowStartRef.current > BLINK_NO_DETECT_MS
         ) {
           // Only log if NO blink occurred in first 10 seconds
           const interviewStart = blinkWindowStartRef.current;
@@ -186,10 +241,10 @@ export default function Home() {
                 ];
               });
               (async () => {
-                                console.log('Uploading blink suspicious event to Firestore', { sessionDocId, user });
-                                console.log('Uploading no face suspicious event to Firestore', { sessionDocId, user });
-                                console.log('Uploading gaze suspicious event to Firestore', { sessionDocId, user });
-                                console.log('Uploading multiple faces suspicious event to Firestore', { sessionDocId, user });
+                                // console.log('Uploading blink suspicious event to Firestore', { sessionDocId, user });
+                                // console.log('Uploading no face suspicious event to Firestore', { sessionDocId, user });
+                                // console.log('Uploading gaze suspicious event to Firestore', { sessionDocId, user });
+                                // console.log('Uploading multiple faces suspicious event to Firestore', { sessionDocId, user });
                 if (!user || !sessionDocId) return;
                 const { doc, getDoc, setDoc, updateDoc } = await import("firebase/firestore");
                 const sessionRef = doc(db, "users", user.uid, "interview_session", sessionDocId);
@@ -227,7 +282,7 @@ export default function Home() {
         if (
           interviewStarted &&
           blinkWindowStartRef.current &&
-          Date.now() - blinkWindowStartRef.current > 10000 &&
+          Date.now() - blinkWindowStartRef.current > BLINK_NO_DETECT_MS &&
           blinkTimesRef.current.length > 0 &&
           lastReasonRef.current === "No blink detected in first 10s"
         ) {
@@ -242,6 +297,22 @@ export default function Home() {
         ctx.translate(ctx.canvas.width, 0);
         ctx.scale(-1, 1);
         ctx.drawImage(videoRef.current, 0, 0, ctx.canvas.width, ctx.canvas.height);
+        ctx.restore();
+
+        // Draw ideal face position circle (centered, semi-transparent)
+        ctx.save();
+        const centerX = ctx.canvas.width / 2;
+        const centerY = ctx.canvas.height / 2;
+        const radius = Math.min(ctx.canvas.width, ctx.canvas.height) * 0.32;
+        ctx.globalAlpha = 0.22;
+        ctx.beginPath();
+        ctx.arc(centerX, centerY, radius, 0, 2 * Math.PI);
+        ctx.strokeStyle = "#FFD3D5";
+        ctx.lineWidth = 6;
+        ctx.setLineDash([12, 10]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.globalAlpha = 1.0;
         ctx.restore();
 
         let faceCount = results.multiFaceLandmarks.length;
@@ -325,6 +396,14 @@ export default function Home() {
             ctx.arc(ctx.canvas.width - pt.x * ctx.canvas.width, pt.y * ctx.canvas.height, 2, 0, 2 * Math.PI);
             ctx.fill();
           });
+            // Draw points on mouth landmarks (13, 14, 78, 308) - yellow (always visible)
+            ctx.fillStyle = "#FFD600";
+            [13, 14, 78, 308].forEach((i: number) => {
+              const pt = landmarks[i];
+              ctx.beginPath();
+              ctx.arc(ctx.canvas.width - pt.x * ctx.canvas.width, pt.y * ctx.canvas.height, 3, 0, 2 * Math.PI);
+              ctx.fill();
+            });
 
           // Strict cooldown: skip detection if cooldown is active
           if (Date.now() < cooldownRef.current) return;
@@ -334,17 +413,78 @@ export default function Home() {
           const leftEye = landmarks[33];
           const rightEye = landmarks[263];
           const leftEyeOuter = landmarks[133];
+            // Draw points on mouth landmarks (13, 14, 78, 308) - yellow
+            ctx.fillStyle = "#FFD600";
+            [13, 14, 78, 308].forEach((i: number) => {
+              const pt = landmarks[i];
+              ctx.beginPath();
+              ctx.arc(ctx.canvas.width - pt.x * ctx.canvas.width, pt.y * ctx.canvas.height, 3, 0, 2 * Math.PI);
+              ctx.fill();
+            });
           const rightEyeOuter = landmarks[362];
           const midX = (leftEye.x + rightEye.x) / 2;
           const forehead = landmarks[10];
           const chin = landmarks[152];
-          // Simplest up/down detection: compare nose.y to fixed range
+          // Simplest down detection: compare nose.y to fixed range
           let reason = "";
-          if (nose.y < 0.35) reason = "Looking up";
-          else if (nose.y > 0.65) reason = "Looking down";
+          if (nose.y > 0.65) reason = "Looking down";
           // Iris landmarks
           const leftIris = landmarks[468];
           const rightIris = landmarks[473];
+            // Iris upward gaze detection
+            // Compare iris y to upper/lower eyelid landmarks
+            // For left eye: upper = 159, lower = 145
+            // For right eye: upper = 386, lower = 374
+            let eyeUpReason = "";
+            const gazeSensitivity = 0.75; // Change this value to adjust all thresholds
+            const leftEyeUpper = landmarks[159];
+            const leftEyeLower = landmarks[145];
+            const rightEyeUpper = landmarks[386];
+            const rightEyeLower = landmarks[374];
+            const leftUpDist = Math.abs(leftIris.y - leftEyeUpper.y);
+            const leftDownDist = Math.abs(leftIris.y - leftEyeLower.y);
+            const rightUpDist = Math.abs(rightIris.y - rightEyeUpper.y);
+            const rightDownDist = Math.abs(rightIris.y - rightEyeLower.y);
+            // All thresholds derived from gazeSensitivity
+            const multiplier = gazeSensitivity;
+            const maxDist = gazeSensitivity * 0.06;
+            const minDiff = (1 - gazeSensitivity) * 0.02;
+            if (leftUpDist < leftDownDist * multiplier && (leftDownDist - leftUpDist) > minDiff && leftUpDist < maxDist) {
+              eyeUpReason = "Looking up (eyes)";
+              console.log('looked up');
+            } else if (rightUpDist < rightDownDist * multiplier && (rightDownDist - rightUpDist) > minDiff && rightUpDist < maxDist) {
+              eyeUpReason = "Looking up (eyes)";
+              console.log('looked up');
+            }
+            // Only log eye up if held for more than 2 seconds
+            if (eyeUpReason === "Looking up (eyes)") {
+              verticalGazeLostRef.current = null;
+              if (
+                verticalGazeStartRef.current &&
+                verticalGazeStartRef.current.direction === eyeUpReason
+              ) {
+                const heldTime = Date.now() - verticalGazeStartRef.current.start;
+                console.log(`Upward gaze held: ${heldTime}ms | leftUpDist: ${leftUpDist.toFixed(4)} | rightUpDist: ${rightUpDist.toFixed(4)}`);
+                if (heldTime > 1000) {
+                  reason = eyeUpReason;
+                } else {
+                  reason = "";
+                }
+              } else {
+                verticalGazeStartRef.current = { direction: eyeUpReason, start: Date.now() };
+                reason = "";
+              }
+            } else {
+              // If gaze lost, start lost timer
+              if (verticalGazeStartRef.current && verticalGazeLostRef.current === null) {
+                verticalGazeLostRef.current = Date.now();
+              }
+              // If lost for more than 300ms, reset
+              if (verticalGazeLostRef.current && Date.now() - verticalGazeLostRef.current > 300) {
+                verticalGazeStartRef.current = null;
+                verticalGazeLostRef.current = null;
+              }
+            }
           // Eye gaze left/right (iris movement, only if head is straight)
           let eyeGazeReason = "";
           if (Math.abs(nose.x - midX) < 0.03) {
@@ -357,23 +497,23 @@ export default function Home() {
           // Only log eye gaze if held for more than 2 seconds
           if (eyeGazeReason === "Looking left (eyes)" || eyeGazeReason === "Looking right (eyes)") {
             if (
-              eyeGazeStartRef.current &&
-              eyeGazeStartRef.current.direction === eyeGazeReason
+              horizontalGazeStartRef.current &&
+              horizontalGazeStartRef.current.direction === eyeGazeReason
             ) {
               // Already tracking this gaze
-              if (Date.now() - eyeGazeStartRef.current.start > 2000) {
+              if (Date.now() - horizontalGazeStartRef.current.start > 2000) {
                 reason = eyeGazeReason;
               } else {
                 reason = "";
               }
             } else {
               // Start tracking new gaze
-              eyeGazeStartRef.current = { direction: eyeGazeReason, start: Date.now() };
+              horizontalGazeStartRef.current = { direction: eyeGazeReason, start: Date.now() };
               reason = "";
             }
           } else {
             // Not looking left/right, reset timer
-            eyeGazeStartRef.current = null;
+            horizontalGazeStartRef.current = null;
           }
           // Head turn left/right (nose position, only if eye detection did not trigger)
           if (!reason && nose.x < midX - 0.05) reason = "Head was turned right";
@@ -414,6 +554,8 @@ export default function Home() {
               }
             })();
             cooldownRef.current = Date.now() + COOLDOWN_MS;
+            verticalGazeStartRef.current = null;
+            horizontalGazeStartRef.current = null;
           }
           // If a new suspicious event is detected, clear the blink warning immediately
           if (
