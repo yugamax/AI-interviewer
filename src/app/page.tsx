@@ -201,55 +201,50 @@ export default function Home() {
                   }
                 }
 
-        // Only run blink detection for first 10 seconds
-        if (
-          interviewStarted &&
-          blinkWindowStartRef.current !== null &&
-          Date.now() - blinkWindowStartRef.current <= 10000
-        ) {
-          let blinkDetected = false;
-          if (results.multiFaceLandmarks.length > 0) {
-            const landmarks = results.multiFaceLandmarks[0];
-            const leftEAR = getEAR(landmarks, 'left');
-            const rightEAR = getEAR(landmarks, 'right');
-            const eyesClosed = leftEAR < BLINK_EAR_THRESH && rightEAR < BLINK_EAR_THRESH;
-            // Only print when a blink is detected
-            if (!lastBlinkStateRef.current && eyesClosed) {
-              blinkDetected = true;
-              blinkTimesRef.current.push(Date.now());
-              console.log('Blinked');
-            }
-            lastBlinkStateRef.current = eyesClosed;
+        // --- BLINK DETECTION ---
+        // Use left eye (landmarks 33, 133, 159, 145) and right eye (263, 362, 386, 374)
+        // EAR = (||p2-p6|| + ||p3-p5||) / (2 * ||p1-p4||)
+        let blinkDetected = false;
+        if (results.multiFaceLandmarks.length > 0) {
+          const landmarks = results.multiFaceLandmarks[0];
+          const leftEAR = getEAR(landmarks, 'left');
+          const rightEAR = getEAR(landmarks, 'right');
+          const eyesClosed = leftEAR < BLINK_EAR_THRESH && rightEAR < BLINK_EAR_THRESH;
+          // Only print when a blink is detected
+          if (!lastBlinkStateRef.current && eyesClosed) {
+            blinkDetected = true;
+            blinkTimesRef.current.push(Date.now());
+            console.log('Blinked');
           }
-          // Remove old blinks
-          blinkTimesRef.current = blinkTimesRef.current.filter(t => Date.now() - t < 10000);
+          lastBlinkStateRef.current = eyesClosed;
         }
-        // Detect if no blink from start of interview for 10 seconds
-        // Only log if NO blink occurred in first 10 seconds
+        // Remove old blinks (keep only those in last BLINK_NO_DETECT_MS window)
+        blinkTimesRef.current = blinkTimesRef.current.filter(t => Date.now() - t < BLINK_NO_DETECT_MS);
+
+        // Single check: If no blink detected in first BLINK_NO_DETECT_MS (default 20s)
         if (
           interviewStarted &&
           blinkWindowStartRef.current !== null &&
           Date.now() - blinkWindowStartRef.current > BLINK_NO_DETECT_MS
         ) {
-          // Only log if NO blink occurred in first 10 seconds
           const interviewStart = blinkWindowStartRef.current;
-          const blinkInFirst10s = blinkTimesRef.current.some(t =>
-            t >= interviewStart && t <= interviewStart + 10000
+          const blinkInWindow = blinkTimesRef.current.some(t =>
+            t >= interviewStart && t <= interviewStart + BLINK_NO_DETECT_MS
           );
-          if (!blinkInFirst10s) {
+          if (!blinkInWindow) {
             if (
-              lastReasonRef.current !== "No blink detected in first 10s" &&
+              lastReasonRef.current !== "No blink detected in first 20s" &&
               Date.now() > cooldownRef.current &&
               !userNotRealSentRef.current
             ) {
-              lastReasonRef.current = "No blink detected in first 10s";
+              lastReasonRef.current = "No blink detected in first 20s";
               setActivityLog((prev) => {
                 // Only add if not already present
-                if (prev.some(item => item.reason === "User might not be real (no blink detected in first 10s)")) {
+                if (prev.some(item => item.reason === "User might not be real (no blink detected in first 20s)")) {
                   return prev;
                 }
                 return [
-                  { reason: "User might not be real (no blink detected in first 10s)", timestamp: Date.now() },
+                  { reason: "User might not be real (no blink detected in first 20s)", timestamp: Date.now() },
                   ...prev
                 ];
               });
@@ -268,7 +263,7 @@ export default function Home() {
                 // Add event as a separate document
                 if (eventsRef) {
                   await addDoc(eventsRef, {
-                    reason: "User might not be real (no blink detected in first 10s)",
+                    reason: "User might not be real (no blink detected in first 20s)",
                     timestamp: Date.now()
                   });
                 }
@@ -278,20 +273,20 @@ export default function Home() {
             }
           }
         } else if (
-          lastReasonRef.current === "No blink detected in first 10s" &&
+          lastReasonRef.current === "No blink detected in first 20s" &&
           (!interviewStarted || blinkWindowStartRef.current === null)
         ) {
           // If interview ends, clear suspicious message and reason
           setSuspicious("");
           lastReasonRef.current = "";
         }
-        // If user blinks after 10s and suspicious message is still set, clear it
+        // If user blinks after 20s and suspicious message is still set, clear it
         if (
           interviewStarted &&
           blinkWindowStartRef.current &&
           Date.now() - blinkWindowStartRef.current > BLINK_NO_DETECT_MS &&
           blinkTimesRef.current.length > 0 &&
-          lastReasonRef.current === "No blink detected in first 10s"
+          lastReasonRef.current === "No blink detected in first 20s"
         ) {
           setSuspicious("");
           lastReasonRef.current = "";
