@@ -6,6 +6,8 @@ import { onAuthStateChanged } from "firebase/auth";
 import { auth } from "@/lib/firebase";
 import { db } from "@/lib/firebase";
 import { collection, addDoc, doc, setDoc, getDoc, updateDoc } from "firebase/firestore";
+const BACKEND_WS_BASE = process.env.NEXT_PUBLIC_BACKEND_WS_BASE || "wss://yugamax-talking-ai.hf.space";
+
 
 export default function Home() {
   // Track if "User might not be real" has already been sent to Firestore for this session
@@ -22,6 +24,7 @@ export default function Home() {
   const [activityLog, setActivityLog] = useState<Array<{ reason: string; timestamp: number }>>([]);
   const [sessionId, setSessionId] = useState<string>("");
   const [sessionDocId, setSessionDocId] = useState<string>("");
+  const noBinkDetectedRef = useRef<number | null>(null); // Timestamp when "no blink" was detected
   // Helper to get user events collection
   // Helper to get interview session document reference
   const getInterviewSessionDoc = () => {
@@ -37,7 +40,7 @@ export default function Home() {
   // Cooldown for suspicious detection
   const cooldownRef = useRef<number>(0);
   const COOLDOWN_MS = 2000; // 2 seconds
-  const BLINK_NO_DETECT_MS = 20000; // Non-blinking time limit (20 seconds)
+  const BLINK_NO_DETECT_MS = 10000; // Non-blinking time limit (20 seconds)
   const GRACE_PERIOD_MS = 5000; // 5 seconds grace period after interview starts
   const [user, setUser] = useState<User | null>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -45,16 +48,50 @@ export default function Home() {
   const [interviewStarted, setInterviewStarted] = useState(false);
   // Reset userNotRealSentRef when interview restarts
   useEffect(() => {
-    if (!interviewStarted) userNotRealSentRef.current = false;
+    if (!interviewStarted) {
+      userNotRealSentRef.current = false;
+      noBinkDetectedRef.current = null;
+    }
   }, [interviewStarted]);
   const [suspicious, setSuspicious] = useState<string>("");
   const [lastFaceTime, setLastFaceTime] = useState(Date.now());
   const lastReasonRef = useRef<string>("");
+  // Per-reason first-seen timestamps (for stability confirmation)
+  const reasonFirstSeenRef = useRef<Record<string, number>>({});
+  // Per-reason last-logged timestamps (to enforce per-reason cooldowns)
+  const reasonLastLoggedRef = useRef<Record<string, number>>({});
+  const REASON_CONFIRM_MS = 800; // Require reason to persist this long before logging
+  const REASON_LOG_COOLDOWN_MS = 5000; // Minimum time between logs for the same reason
+  // Per-frame consecutive detection counts (helps reduce single-frame noise)
+  const prevFrameReasonRef = useRef<string | null>(null);
+  const reasonConsecutiveRef = useRef<Record<string, number>>({});
+  const REASON_CONSECUTIVE_FRAMES = 4; // require this many consecutive frames for quick detections
+  // Longer cooldown for vertical up/down to avoid rapid toggles
+  const REASON_LOG_COOLDOWN_MS_VERTICAL = 7000;
   const [cameraReady, setCameraReady] = useState(false);
   const [faceMeshReady, setFaceMeshReady] = useState(false);
   const cameraRef = useRef<any>(null);
   const faceMeshRef = useRef<any>(null);
-  const lastScreenshotSentRef = useRef<number>(0);
+  const [aiAutoStarted, setAiAutoStarted] = useState(false);
+  const [aiCountdown, setAiCountdown] = useState<number | null>(null);
+  const aiCountdownRef = useRef<number | null>(null);
+  // Camera countdown and detection gating
+  const [cameraCountdown, setCameraCountdown] = useState<number | null>(null);
+  const cameraCountdownRef = useRef<number | null>(null);
+  const detectionEnabledRef = useRef<boolean>(false);
+  const [detectionEnabled, setDetectionEnabled] = useState<boolean>(false);
+  // --- AI chat / WebSocket / recording state (integrated on same page) ---
+  const wsRef = useRef<WebSocket | null>(null);
+  const [wsConnected, setWsConnected] = useState(false);
+  const [aiMessages, setAiMessages] = useState<Array<{ role: string; text: string }>>([]);
+  const [questionText, setQuestionText] = useState<string | null>(null);
+  const [isRecording, setIsRecording] = useState(false);
+  const [isAudioPlaying, setIsAudioPlaying] = useState(false);
+  const mediaRecorderRef2 = useRef<MediaRecorder | null>(null);
+  const audioChunksRef2 = useRef<BlobPart[]>([]);
+  const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const lastTtsEndedAtRef = useRef<number | null>(null);
+  const [aiStatus, setAiStatus] = useState<string>("");
 
   useEffect(() => {
     if (interviewStarted) {
@@ -94,6 +131,125 @@ export default function Home() {
       }
     };
   }, [interviewStarted]);
+
+  // Start AI countdown when interview starts
+  useEffect(() => {
+    if (!interviewStarted) {
+      // cleanup any countdown
+      if (aiCountdownRef.current) {
+        clearInterval(aiCountdownRef.current);
+        aiCountdownRef.current = null;
+      }
+      if (cameraCountdownRef.current) {
+        clearInterval(cameraCountdownRef.current);
+        cameraCountdownRef.current = null;
+      }
+      setAiCountdown(null);
+      setAiAutoStarted(false);
+      setCameraCountdown(null);
+      setDetectionEnabled(false);
+      detectionEnabledRef.current = false;
+      return;
+    }
+
+    // begin 3s camera countdown (3,2,1) then enable detection and talking AI
+    setAiAutoStarted(false);
+    setAiCountdown(3);
+    setCameraCountdown(3);
+    setDetectionEnabled(false);
+    detectionEnabledRef.current = false;
+
+    // aiCountdown ticks (for UI)
+    aiCountdownRef.current = window.setInterval(() => {
+      setAiCountdown((c) => {
+        const next = (c ?? 0) - 1;
+        if (next <= 0) {
+          if (aiCountdownRef.current) { clearInterval(aiCountdownRef.current); aiCountdownRef.current = null; }
+          setAiCountdown(0);
+        }
+        return next;
+      });
+    }, 1000);
+
+    // camera countdown controls when detection & AI start
+    cameraCountdownRef.current = window.setInterval(() => {
+      setCameraCountdown((c) => {
+        const next = (c ?? 0) - 1;
+        if (next <= 0) {
+          if (cameraCountdownRef.current) { clearInterval(cameraCountdownRef.current); cameraCountdownRef.current = null; }
+          setCameraCountdown(0);
+          detectionEnabledRef.current = true;
+          setDetectionEnabled(true);
+          setAiAutoStarted(true);
+        }
+        return next;
+      });
+    }, 1000);
+  }, [interviewStarted]);
+
+  // Auto-connect WS when interview starts
+  useEffect(() => {
+    if (!interviewStarted || !aiAutoStarted) return;
+    (async () => {
+      try {
+        if (!auth.currentUser) return;
+        const idToken = await auth.currentUser.getIdToken(true);
+        const params = new URLSearchParams({ idToken, interviewId: sessionId });
+        const url = `${BACKEND_WS_BASE}/groqspeaks?${params.toString()}`;
+        console.log("Connecting AI WS ->", url);
+        const ws = new WebSocket(url);
+        ws.binaryType = 'arraybuffer';
+        wsRef.current = ws;
+
+        ws.onopen = () => {
+          console.log('AI WS open');
+          setWsConnected(true);
+        };
+
+        ws.onmessage = (ev) => {
+          try {
+            if (typeof ev.data !== 'string' && ev.data instanceof ArrayBuffer) {
+              const arr = new Uint8Array(ev.data as ArrayBuffer);
+              const blob = new Blob([arr], { type: 'audio/wav' });
+              playBlobAudio(blob);
+              setAiMessages((m) => [...m, { role: 'server-audio', text: `Received audio (${arr.byteLength} bytes)` }]);
+              return;
+            }
+            const payload = JSON.parse(ev.data as string);
+            if (payload.text) {
+              setQuestionText(payload.text);
+              setAiMessages((m) => [...m, { role: 'ai', text: payload.text }]);
+            }
+            if (payload.audio_base64) playBase64Audio(payload.audio_base64);
+            if (payload.type === 'transcript' && payload.transcript) {
+              setAiMessages((m) => [...m, { role: 'user-transcript', text: payload.transcript }]);
+            }
+            if (payload.type === 'final_score') {
+              setAiMessages((m) => [...m, { role: 'final_score', text: `Score: ${payload.score}` }]);
+            }
+          } catch (e) {
+            console.warn('WS message parse error', e, ev);
+          }
+        };
+
+        ws.onerror = (err) => {
+          console.error('AI WS error', err);
+        };
+
+        ws.onclose = () => {
+          setWsConnected(false);
+        };
+      } catch (e) {
+        console.error('AI WS connect error', e);
+      }
+    })();
+
+    return () => {
+      try { wsRef.current?.close(); } catch (e) {}
+      wsRef.current = null;
+      setWsConnected(false);
+    };
+  }, [interviewStarted, aiAutoStarted]);
 
   // Load MediaPipe scripts when interview starts
   useEffect(() => {
@@ -201,9 +357,6 @@ export default function Home() {
                   }
                 }
 
-        // --- BLINK DETECTION ---
-        // Use left eye (landmarks 33, 133, 159, 145) and right eye (263, 362, 386, 374)
-        // EAR = (||p2-p6|| + ||p3-p5||) / (2 * ||p1-p4||)
         let blinkDetected = false;
         if (results.multiFaceLandmarks.length > 0) {
           const landmarks = results.multiFaceLandmarks[0];
@@ -214,10 +367,12 @@ export default function Home() {
           if (!lastBlinkStateRef.current && eyesClosed) {
             blinkDetected = true;
             blinkTimesRef.current.push(Date.now());
-            console.log('Blinked');
+            console.log('Blinked', { leftEAR, rightEAR, BLINK_EAR_THRESH });
           }
           lastBlinkStateRef.current = eyesClosed;
         }
+        console.log('Blink detection:', { blinkCount: blinkTimesRef.current.length, noBinkDetected: noBinkDetectedRef.current, lastReason: lastReasonRef.current });
+        
         // Remove old blinks (keep only those in last BLINK_NO_DETECT_MS window)
         blinkTimesRef.current = blinkTimesRef.current.filter(t => Date.now() - t < BLINK_NO_DETECT_MS);
 
@@ -228,9 +383,11 @@ export default function Home() {
           Date.now() - blinkWindowStartRef.current > BLINK_NO_DETECT_MS
         ) {
           const interviewStart = blinkWindowStartRef.current;
+          // Check if ANY blink occurred within the 20-second window (from start to 20s mark)
           const blinkInWindow = blinkTimesRef.current.some(t =>
             t >= interviewStart && t <= interviewStart + BLINK_NO_DETECT_MS
           );
+          // Only trigger "no blink" warning if truly no blinks in the window
           if (!blinkInWindow) {
             if (
               lastReasonRef.current !== "No blink detected in first 20s" &&
@@ -248,6 +405,7 @@ export default function Home() {
                   ...prev
                 ];
               });
+              noBinkDetectedRef.current = Date.now(); // Record when no-blink was detected
               (async () => {
                 if (!user || !sessionDocId) return;
                 const { doc, getDoc, setDoc, addDoc, collection } = await import("firebase/firestore");
@@ -271,23 +429,17 @@ export default function Home() {
               })();
               cooldownRef.current = Date.now() + COOLDOWN_MS;
             }
+          } else {
+            // Blink WAS detected in the window - mark this as completed so we never show the warning
+            if (!userNotRealSentRef.current) {
+              userNotRealSentRef.current = true; // Prevent any no-blink warning
+            }
           }
         } else if (
           lastReasonRef.current === "No blink detected in first 20s" &&
           (!interviewStarted || blinkWindowStartRef.current === null)
         ) {
           // If interview ends, clear suspicious message and reason
-          setSuspicious("");
-          lastReasonRef.current = "";
-        }
-        // If user blinks after 20s and suspicious message is still set, clear it
-        if (
-          interviewStarted &&
-          blinkWindowStartRef.current &&
-          Date.now() - blinkWindowStartRef.current > BLINK_NO_DETECT_MS &&
-          blinkTimesRef.current.length > 0 &&
-          lastReasonRef.current === "No blink detected in first 20s"
-        ) {
           setSuspicious("");
           lastReasonRef.current = "";
         }
@@ -332,24 +484,19 @@ export default function Home() {
             ]);
             (async () => {
               const sessionRef = getInterviewSessionDoc();
+              const eventsRef = getEventsCollectionRef();
               if (sessionRef) {
                 const docSnap = await getDoc(sessionRef);
                 if (!docSnap.exists()) {
                   await setDoc(sessionRef, {
                     sessionId: sessionDocId,
-                    startTime: Date.now(),
-                    events: [
-                      { reason: "No face detected", timestamp: Date.now() }
-                    ]
+                    startTime: Date.now()
                   });
-                } else {
-                  const data = docSnap.data();
-                  const events = Array.isArray(data.events) ? data.events : [];
-                  await updateDoc(sessionRef, {
-                    events: [
-                      ...events,
-                      { reason: "No face detected", timestamp: Date.now() }
-                    ]
+                }
+                if (eventsRef) {
+                  await addDoc(eventsRef, {
+                    reason: "No face detected",
+                    timestamp: Date.now()
                   });
                 }
               }
@@ -427,191 +574,218 @@ export default function Home() {
           const midX = (leftEye.x + rightEye.x) / 2;
           const forehead = landmarks[10];
           const chin = landmarks[152];
-          // Simplest down detection: compare nose.y to fixed range
+          // Robust head-down detection using forehead/chin/nose vertical ratio
           let reason = "";
-          if (nose.y > 0.65) reason = "Looking down";
-          // Iris landmarks
-          const leftIris = landmarks[468];
-          const rightIris = landmarks[473];
-            // Iris upward gaze detection
-            // Compare iris y to upper/lower eyelid landmarks
+          const faceHeight = Math.max(1e-6, chin.y - forehead.y);
+          const noseRel = (nose.y - forehead.y) / faceHeight; // 0..1 within face box
+          const chinRel = (chin.y - nose.y) / faceHeight; // how far chin is below nose
+          const HEAD_DOWN_THRESH = 0.62; // stricter threshold for head-down
+          const HEAD_DOWN_CHIN_MIN = 0.12; // require chin to be noticeably below nose
+          const DEBUG_DETECTION = false; // set true to enable console.debug values
+
+          // Combined head-down score: prefer noseRel but require chin support
+          const headPitchScore = noseRel; // simple score for now
+          const headDownCandidate = headPitchScore > HEAD_DOWN_THRESH && chinRel > HEAD_DOWN_CHIN_MIN;
+
+          if (DEBUG_DETECTION) console.debug('headDownCheck', { noseRel, chinRel, faceHeight, headPitchScore, headDownCandidate });
+
+          // If head is clearly down, set reason immediately (instant detection)
+          if (headDownCandidate) {
+            reason = "Looking down (head)";
+          }
+            // Iris landmarks
+            const leftIris = landmarks[468];
+            const rightIris = landmarks[473];
+            // More robust upward-gaze detection using iris offset from eye center
             // For left eye: upper = 159, lower = 145
             // For right eye: upper = 386, lower = 374
             let eyeUpReason = "";
-            const gazeSensitivity = 0.7; // Change this value to adjust all thresholds
-            const leftEyeUpper = landmarks[159];
-            const leftEyeLower = landmarks[145];
-            const rightEyeUpper = landmarks[386];
-            const rightEyeLower = landmarks[374];
-            const leftUpDist = Math.abs(leftIris.y - leftEyeUpper.y);
-            const leftDownDist = Math.abs(leftIris.y - leftEyeLower.y);
-            const rightUpDist = Math.abs(rightIris.y - rightEyeUpper.y);
-            const rightDownDist = Math.abs(rightIris.y - rightEyeLower.y);
-            // All thresholds derived from gazeSensitivity
-            const multiplier = gazeSensitivity;
-            const maxDist = gazeSensitivity * 0.06;
-            const minDiff = (1 - gazeSensitivity) * 0.02;
-            if (leftUpDist < leftDownDist * multiplier && (leftDownDist - leftUpDist) > minDiff && leftUpDist < maxDist) {
-              eyeUpReason = "Looking up (eyes)";
-              console.log('looked up');
-            } else if (rightUpDist < rightDownDist * multiplier && (rightDownDist - rightUpDist) > minDiff && rightUpDist < maxDist) {
-              eyeUpReason = "Looking up (eyes)";
-              console.log('looked up');
-            }
-            // Only log eye up if held for more than 2 seconds
-            if (eyeUpReason === "Looking up (eyes)") {
-              verticalGazeLostRef.current = null;
-              if (
-                verticalGazeStartRef.current &&
-                verticalGazeStartRef.current.direction === eyeUpReason
-              ) {
-                const heldTime = Date.now() - verticalGazeStartRef.current.start;
-                console.log(`Upward gaze held: ${heldTime}ms | leftUpDist: ${leftUpDist.toFixed(4)} | rightUpDist: ${rightUpDist.toFixed(4)}`);
-                if (heldTime > 1000) {
-                  reason = eyeUpReason;
-                } else {
-                  reason = "";
-                }
-              } else {
-                verticalGazeStartRef.current = { direction: eyeUpReason, start: Date.now() };
-                reason = "";
+            const leftUpper = landmarks[159];
+            const leftLower = landmarks[145];
+            const rightUpper = landmarks[386];
+            const rightLower = landmarks[374];
+
+            const leftEyeHeight = Math.abs(leftLower.y - leftUpper.y);
+            const rightEyeHeight = Math.abs(rightLower.y - rightUpper.y);
+
+            // Require eyes to be reasonably open to avoid mis-detecting blinks as "up"
+            const EYE_OPEN_MIN = 0.008; // normalized units
+            const eyesOpen = leftEyeHeight > EYE_OPEN_MIN && rightEyeHeight > EYE_OPEN_MIN;
+
+            if (eyesOpen) {
+              const leftCenterY = (leftUpper.y + leftLower.y) / 2;
+              const rightCenterY = (rightUpper.y + rightLower.y) / 2;
+              // positive when iris is above the eye center
+              const leftOffset = (leftCenterY - leftIris.y) / (Math.max(leftEyeHeight, 1e-6) / 2);
+              const rightOffset = (rightCenterY - rightIris.y) / (Math.max(rightEyeHeight, 1e-6) / 2);
+              const avgOffset = (leftOffset + rightOffset) / 2;
+              const OFFSET_UP_THRESH = 0.35; // tuned threshold: > means looking up
+
+              if (avgOffset > OFFSET_UP_THRESH) {
+                eyeUpReason = "Looking up (eyes)";
               }
-            } else {
-              // If gaze lost, start lost timer
+            }
+
+            // Vertical detection done: handle immediate eye-up and head-down results
+            if (eyeUpReason === "Looking up (eyes)") {
+              // immediate eye-up detected
+              reason = eyeUpReason;
+              verticalGazeLostRef.current = null;
+              verticalGazeStartRef.current = null;
+            }
+
+            // If eyes are not indicating up and head-down hasn't triggered, allow vertical reset
+            if (!reason) {
               if (verticalGazeStartRef.current && verticalGazeLostRef.current === null) {
                 verticalGazeLostRef.current = Date.now();
               }
-              // If lost for more than 300ms, reset
               if (verticalGazeLostRef.current && Date.now() - verticalGazeLostRef.current > 300) {
                 verticalGazeStartRef.current = null;
                 verticalGazeLostRef.current = null;
               }
             }
+
           // Eye gaze left/right (iris movement, only if head is straight)
           let eyeGazeReason = "";
           if (Math.abs(nose.x - midX) < 0.03) {
-            // Use only outer points for left/right gaze
-            const leftDistOuter = Math.abs(leftIris.x - landmarks[133].x);
-            if (leftDistOuter < 0.025) eyeGazeReason = "Looking left (eyes)";
-            const rightDistOuter = Math.abs(rightIris.x - landmarks[362].x);
-            if (!eyeGazeReason && rightDistOuter < 0.025) eyeGazeReason = "Looking right (eyes)";
+            const leftEyeWidth = Math.abs(landmarks[133].x - landmarks[33].x);
+            const rightEyeWidth = Math.abs(landmarks[362].x - landmarks[263].x);
+            const leftIrisPos = leftEyeWidth > 0 ? Math.abs(leftIris.x - landmarks[33].x) / leftEyeWidth : 0.5;
+            const rightIrisPos = rightEyeWidth > 0 ? Math.abs(rightIris.x - landmarks[263].x) / rightEyeWidth : 0.5;
+            if (leftIrisPos > 0.6) eyeGazeReason = "Looking left (eyes)";
+            if (!eyeGazeReason && rightIrisPos > 0.6) eyeGazeReason = "Looking right (eyes)";
           }
-          // Only log eye gaze if held for more than 2 seconds
+
+          // Only log eye gaze if held for more than 2 seconds (debounced)
           if (eyeGazeReason === "Looking left (eyes)" || eyeGazeReason === "Looking right (eyes)") {
             if (
               horizontalGazeStartRef.current &&
               horizontalGazeStartRef.current.direction === eyeGazeReason
             ) {
-              // Already tracking this gaze
               if (Date.now() - horizontalGazeStartRef.current.start > 2000) {
                 reason = eyeGazeReason;
               } else {
                 reason = "";
               }
             } else {
-              // Start tracking new gaze
               horizontalGazeStartRef.current = { direction: eyeGazeReason, start: Date.now() };
               reason = "";
             }
           } else {
-            // Not looking left/right, reset timer
             horizontalGazeStartRef.current = null;
           }
           // Head turn left/right (nose position, only if eye detection did not trigger)
           if (!reason && nose.x < midX - 0.05) reason = "Head was turned right";
           else if (!reason && nose.x > midX + 0.05) reason = "Head was turned left";
-          // Always log eye looking left/right as suspicious
-          if (
-            reason &&
-            lastReasonRef.current !== reason
-          ) {
-            setSuspicious(reason);
-            lastReasonRef.current = reason;
-            setActivityLog((prev) => [
-              { reason, timestamp: Date.now() },
-              ...prev
-            ]);
-            (async () => {
-              const sessionRef = getInterviewSessionDoc();
-              if (sessionRef) {
-                const docSnap = await getDoc(sessionRef);
-                if (!docSnap.exists()) {
-                  await setDoc(sessionRef, {
-                    sessionId: sessionDocId,
-                    startTime: Date.now(),
-                    events: [
-                      { reason, timestamp: Date.now() }
-                    ]
-                  });
-                } else {
-                  const data = docSnap.data();
-                  const events = Array.isArray(data.events) ? data.events : [];
-                  await updateDoc(sessionRef, {
-                    events: [
-                      ...events,
-                      { reason, timestamp: Date.now() }
-                    ]
-                  });
+          // Per-reason confirmation and per-reason cooldown to avoid spammy logs
+          const now = Date.now();
+          if (reason) {
+            // increment consecutive count for this reason
+            if (prevFrameReasonRef.current === reason) {
+              reasonConsecutiveRef.current[reason] = (reasonConsecutiveRef.current[reason] || 0) + 1;
+            } else {
+              reasonConsecutiveRef.current[reason] = 1;
+            }
+            prevFrameReasonRef.current = reason;
+
+            // mark first-seen time for this reason if not already
+            if (!reasonFirstSeenRef.current[reason]) reasonFirstSeenRef.current[reason] = now;
+            const seenFor = now - (reasonFirstSeenRef.current[reason] || now);
+            const lastLogged = reasonLastLoggedRef.current[reason] || 0;
+
+            // choose per-reason confirmation (allow near-instant for vertical if seen for consecutive frames)
+            const isVerticalQuick = /Looking up|Looking down/.test(reason);
+            const requiredConfirm = isVerticalQuick ? 0 : REASON_CONFIRM_MS;
+            const consecutive = reasonConsecutiveRef.current[reason] || 0;
+            const verticalCooldown = isVerticalQuick ? REASON_LOG_COOLDOWN_MS_VERTICAL : REASON_LOG_COOLDOWN_MS;
+
+            // require the reason to be stable for requiredConfirm (time) OR consecutive frames, and respect per-reason cooldown
+            const confirmByTime = seenFor >= requiredConfirm;
+            const confirmByFrames = isVerticalQuick ? consecutive >= REASON_CONSECUTIVE_FRAMES : consecutive >= 1;
+            if ((confirmByTime || confirmByFrames) && now - lastLogged >= verticalCooldown) {
+              // log the confirmed reason
+              setSuspicious(reason);
+              lastReasonRef.current = reason;
+              setActivityLog((prev) => [
+                { reason, timestamp: now },
+                ...prev
+              ]);
+              (async () => {
+                const sessionRef = getInterviewSessionDoc();
+                const eventsRef = getEventsCollectionRef();
+                if (sessionRef) {
+                  const docSnap = await getDoc(sessionRef);
+                  if (!docSnap.exists()) {
+                    await setDoc(sessionRef, {
+                      sessionId: sessionDocId,
+                      startTime: Date.now()
+                    });
+                  }
+                  if (eventsRef) {
+                    await addDoc(eventsRef, {
+                      reason,
+                      timestamp: Date.now()
+                    });
+                  }
                 }
-              }
-            })();
-            cooldownRef.current = Date.now() + COOLDOWN_MS;
-            verticalGazeStartRef.current = null;
-            horizontalGazeStartRef.current = null;
-          }
-          // If a new suspicious event is detected, clear the blink warning immediately
-          if (
-            reason &&
-            lastReasonRef.current === reason &&
-            suspicious === "User might not be real (no blink detected in first 10s)"
-          ) {
-            setSuspicious(reason);
-          }
-          else if (!reason && lastReasonRef.current && lastReasonRef.current !== "No face detected") {
-            setSuspicious("");
-            lastReasonRef.current = "";
+              })();
+              // update last-logged time for this reason and global cooldown to avoid immediate other logs
+              reasonLastLoggedRef.current[reason] = now;
+              cooldownRef.current = now + COOLDOWN_MS;
+              verticalGazeStartRef.current = null;
+              horizontalGazeStartRef.current = null;
+              // clear first-seen for this reason so it must re-accumulate next time
+              reasonFirstSeenRef.current[reason] = 0;
+            }
+
+            // If a pending reason is present but not yet confirmed, keep UI quiet
+            if (reason && lastReasonRef.current === reason && suspicious === "User might not be real (no blink detected in first 10s)") {
+              setSuspicious(reason);
+            }
+          } else {
+            // no reason detected: clear transient first-seen timers
+            reasonFirstSeenRef.current = {};
+            // reset consecutive counters when nothing detected
+            prevFrameReasonRef.current = null;
+            reasonConsecutiveRef.current = {};
+            if (!reason && lastReasonRef.current && lastReasonRef.current !== "No face detected") {
+              setSuspicious("");
+              lastReasonRef.current = "";
+            }
           }
         });
 
-        if (faceCount > 1 && Date.now() - lastScreenshotSentRef.current > 5000) {
-          if (
-            lastReasonRef.current !== "Multiple faces detected" &&
-            Date.now() > cooldownRef.current
-          ) {
+        if (faceCount > 1) {
+          const now = Date.now();
+          const lastLogged = reasonLastLoggedRef.current["Multiple faces detected"] || 0;
+          if (now - lastLogged >= REASON_LOG_COOLDOWN_MS) {
             setSuspicious("Multiple faces detected");
             lastReasonRef.current = "Multiple faces detected";
             setActivityLog((prev) => [
-              { reason: "Multiple faces detected", timestamp: Date.now() },
+              { reason: "Multiple faces detected", timestamp: now },
               ...prev
             ]);
-            // Take screenshot
-            const screenshot = canvasRef.current?.toDataURL();
             (async () => {
               const sessionRef = getInterviewSessionDoc();
+              const eventsRef = getEventsCollectionRef();
               if (sessionRef) {
                 const docSnap = await getDoc(sessionRef);
                 if (!docSnap.exists()) {
                   await setDoc(sessionRef, {
                     sessionId: sessionDocId,
-                    startTime: Date.now(),
-                    events: [
-                      { reason: "Multiple faces detected", screenshot, timestamp: Date.now() }
-                    ]
+                    startTime: Date.now()
                   });
-                } else {
-                  const data = docSnap.data();
-                  const events = Array.isArray(data.events) ? data.events : [];
-                  await updateDoc(sessionRef, {
-                    events: [
-                      ...events,
-                      { reason: "Multiple faces detected", screenshot, timestamp: Date.now() }
-                    ]
+                }
+                if (eventsRef) {
+                  await addDoc(eventsRef, {
+                    reason: "Multiple faces detected",
+                    timestamp: now
                   });
                 }
               }
             })();
-            lastScreenshotSentRef.current = Date.now();
-            cooldownRef.current = Date.now() + COOLDOWN_MS;
+            reasonLastLoggedRef.current["Multiple faces detected"] = now;
+            cooldownRef.current = now + COOLDOWN_MS;
           }
         }
       });
@@ -619,7 +793,8 @@ export default function Home() {
       // @ts-ignore
       cameraRef.current = new window.Camera(videoRef.current, {
         onFrame: async () => {
-          await faceMeshRef.current.send({ image: videoRef.current! });
+          if (!detectionEnabledRef.current) return;
+          try { await faceMeshRef.current.send({ image: videoRef.current! }); } catch (e) { /* ignore until enabled */ }
         },
         width: 640,
         height: 480,
@@ -630,6 +805,87 @@ export default function Home() {
       if (cameraRef.current) cameraRef.current.stop();
     };
   }, [cameraReady, faceMeshReady, interviewStarted]);
+
+  // Audio playback helpers for AI responses
+  function playBase64Audio(base64Data: string) {
+    try {
+      const audioBytes = Uint8Array.from(atob(base64Data), (c) => c.charCodeAt(0));
+      const blob = new Blob([audioBytes], { type: "audio/wav" });
+      playBlobAudio(blob);
+    } catch (e) {
+      console.error("playBase64Audio error", e);
+    }
+  }
+
+  function playBlobAudio(blob: Blob) {
+    try {
+      const url = URL.createObjectURL(blob);
+      const audio = new Audio(url);
+      setIsAudioPlaying(true);
+      audio.onended = () => {
+        setIsAudioPlaying(false);
+        setAiStatus("AI finished speaking. Ready to record your answer.");
+        lastTtsEndedAtRef.current = performance.now();
+        URL.revokeObjectURL(url);
+      };
+      audio.play().catch((err) => {
+        console.error('playBlobAudio error', err);
+        setIsAudioPlaying(false);
+        URL.revokeObjectURL(url);
+      });
+    } catch (e) {
+      console.error(e);
+    }
+  }
+
+  // Recording and send to WS
+  async function toggleRecordingAnswer() {
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      alert('AI WebSocket not connected yet.');
+      return;
+    }
+    if (isAudioPlaying) {
+      alert('AI is speaking. Wait before recording.');
+      return;
+    }
+    if (!isRecording) {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        const mr = new MediaRecorder(stream);
+        mediaRecorderRef2.current = mr;
+        audioChunksRef2.current = [];
+        mr.ondataavailable = (e) => {
+          if (e.data.size > 0) audioChunksRef2.current.push(e.data);
+        };
+        mr.onstop = async () => {
+          const blob = new Blob(audioChunksRef2.current, { type: 'audio/webm' });
+          try {
+            // send empty metrics first
+            ws.send(JSON.stringify({ type: 'metrics', interviewId: sessionId, questionIndex: 0, metrics: {} }));
+            await new Promise((r) => setTimeout(r, 50));
+          } catch (e) {}
+          const ab = await blob.arrayBuffer();
+          ws.send(ab);
+          setAiMessages((m) => [...m, { role: 'user-audio', text: `Sent audio (${Math.round(ab.byteLength/1024)} KB)` }]);
+        };
+        mr.start();
+        setIsRecording(true);
+        setAiStatus('Recording... speak your answer then click again to stop.');
+      } catch (e) {
+        console.error('Mic error', e);
+      }
+    } else {
+      mediaRecorderRef2.current?.stop();
+      setIsRecording(false);
+      setAiStatus('Answer sent.');
+    }
+  }
+
+  // auto-scroll messages when aiMessages update
+  useEffect(() => {
+    try { messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' }); } catch(e) {}
+  }, [aiMessages]);
 
   return (
     <div className="min-h-screen bg-[#181824] flex flex-col">
@@ -665,7 +921,7 @@ export default function Home() {
         <div className="w-full max-w-5xl flex flex-col md:flex-row items-center justify-center gap-8">
           {/* Detection and activity log box */}
           {interviewStarted && (
-            <div className="w-full md:w-[320px] min-h-[220px] bg-[#232336] border-2 border-[#540863] rounded-xl shadow-lg p-4 flex flex-col gap-2 mb-6 md:mb-0">
+            <div className="w-full md:w-[260px] min-h-[180px] bg-[#232336] border-2 border-[#540863] rounded-xl shadow-lg p-3 flex flex-col gap-2 mb-6 md:mb-0">
               <h3 className="text-lg font-bold mb-2 text-[#FFD3D5]">Suspicious Activity Log</h3>
               <div className="flex flex-col gap-2 overflow-y-auto scrollbar-thin scrollbar-thumb-[#540863] scrollbar-track-[#232336]" style={{ maxHeight: '260px' }}>
                 {activityLog.length === 0 ? (
@@ -696,10 +952,10 @@ export default function Home() {
                   className="rounded-xl overflow-hidden border-4 border-[#540863] shadow-lg bg-[#232336] mx-auto flex justify-center items-center"
                   style={{
                     width: '100%',
-                    maxWidth: '700px',
+                    maxWidth: '520px',
                     aspectRatio: '16/9',
-                    minWidth: '220px',
-                    minHeight: '140px',
+                    minWidth: '200px',
+                    minHeight: '120px',
                     position: 'relative',
                   }}
                 >
@@ -708,18 +964,53 @@ export default function Home() {
                     autoPlay
                     playsInline
                     muted
-                    width={700}
-                    height={394}
+                    width={520}
+                    height={292}
                     className="absolute top-0 left-0 w-full h-full object-cover"
                     style={{ borderRadius: '0.75rem', zIndex: 1, background: '#232336', transform: 'scaleX(-1)' }}
                   />
                   <canvas
                     ref={canvasRef}
-                    width={700}
-                    height={394}
+                    width={520}
+                    height={292}
                     className="absolute top-0 left-0 w-full h-full"
                     style={{ zIndex: 2, borderRadius: '0.75rem', background: '#232336' }}
                   />
+                  {cameraCountdown !== null && cameraCountdown > 0 && (
+                    <div style={{ zIndex: 5 }} className="absolute inset-0 flex items-center justify-center pointer-events-none">
+                      <div className="text-white text-6xl font-bold drop-shadow-lg bg-black/40 rounded-full w-28 h-28 flex items-center justify-center">{cameraCountdown}</div>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+            {/* AI chat + controls (integrated) */}
+            {interviewStarted && (
+              <div className="w-full max-w-3xl mt-4 grid grid-cols-1 md:grid-cols-3 gap-4">
+                <div className="md:col-span-1 bg-[#232336] p-3 rounded-lg border border-[#540863]">
+                  <div className="font-semibold text-[#FFD3D5] mb-2">AI Status</div>
+                  <div className="text-sm text-gray-300">WS: {wsConnected ? 'connected' : 'disconnected'}</div>
+                  <div className="text-sm text-gray-300">Audio: {isAudioPlaying ? 'playing' : 'idle'}</div>
+                  <div className="text-sm text-gray-300">Status: {aiStatus || '—'}</div>
+                  {aiCountdown !== null && !aiAutoStarted && (
+                    <div className="mt-2 text-sm text-yellow-300">Talking AI starts in: {aiCountdown}s</div>
+                  )}
+                  <div className="mt-3">
+                    <button onClick={toggleRecordingAnswer} className="px-3 py-2 rounded bg-[#540863] text-[#FFD3D5]">{isRecording ? 'Stop & Send Answer' : 'Start Recording Answer'}</button>
+                  </div>
+                </div>
+                <div className="md:col-span-2 bg-[#232336] p-3 rounded-lg border border-[#540863]">
+                  <div className="font-semibold text-[#FFD3D5] mb-2">Question</div>
+                  <div className="text-sm text-gray-300 mb-4">{questionText || 'Waiting for the AI to send the first question...'}</div>
+                  <div className="overflow-y-auto" style={{ maxHeight: 200 }}>
+                    {aiMessages.map((m, i) => (
+                      <div key={i} className="mb-2">
+                        <div className="text-xs text-gray-400">{m.role}</div>
+                        <div className="p-2 rounded bg-[#35354a] text-sm">{m.text}</div>
+                      </div>
+                    ))}
+                    <div ref={messagesEndRef} />
+                  </div>
                 </div>
               </div>
             )}
@@ -734,10 +1025,12 @@ export default function Home() {
               <button
                 onClick={async () => {
                   setInterviewStarted(false);
+                  // cleanup AI WS and recording
+                  try { wsRef.current?.close(); } catch(e) {}
+                  try { mediaRecorderRef2.current?.stream?.getTracks().forEach(t => t.stop()); } catch(e) {}
                   // Mark session end in Firestore
                   if (user && sessionDocId) {
                     const sessionRef = doc(db, "users", user.uid, "sessions", sessionDocId);
-                    const eventsRef = collection(db, "users", user.uid, "sessions", sessionDocId, "events");
                     await updateDoc(sessionRef, {
                       endTime: Date.now(),
                     });
@@ -763,8 +1056,7 @@ export default function Home() {
                     const sessionRef = doc(db, "users", user.uid, "sessions", newSessionId);
                     await setDoc(sessionRef, {
                       sessionId: newSessionId,
-                      startTime: Date.now(),
-                      events: []
+                      startTime: Date.now()
                     });
                   }
                 }}
