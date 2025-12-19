@@ -1,0 +1,104 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- Helpers ----------
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && request.auth.token.admin == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isParticipant(chatId) {
+      return isSignedIn() && exists(/databases/$(database)/documents/chats/$(chatId)/participants/$(request.auth.uid));
+    }
+
+    // ---------- Users / Profiles ----------
+    // User profile documents
+    match /users/{userId} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn() && request.auth.uid == userId;
+      allow update, delete: if isSignedIn() && request.auth.uid == userId;
+
+      // Subcollection: sessions used by AI Interview Monitoring
+      match /sessions/{sessionId} {
+        // Owner may read/write their sessions; admins may read for monitoring
+        allow read: if isAdmin() || isOwner(userId);
+        allow create: if isAdmin() || isOwner(userId);
+        allow update, delete: if isAdmin();
+
+        // Subcollection: events (suspicious activity logs)
+        match /events/{eventId} {
+          allow read: if isAdmin() || isOwner(userId);
+          allow write: if isAdmin() || isOwner(userId);
+        }
+      }
+    }
+
+    // ---------- Chats / Messages ----------
+    match /chats/{chatId}/messages/{messageId} {
+      allow read: if isSignedIn() && isParticipant(chatId);
+      allow create: if isSignedIn()
+        && request.resource.data.createdBy == request.auth.uid
+        && request.resource.data.keys().hasAll(['createdAt','createdBy','text']);
+      allow update, delete: if isSignedIn() && resource.data.createdBy == request.auth.uid;
+    }
+
+    // ---------- INTERVIEW / RAG APP RULES ----------
+    // RAG context - read-only to signed in users; only Admin SDK writes
+    match /interview_context/{docId} {
+      allow read: if isSignedIn();
+      allow write: if false;
+    }
+
+    // Global questions (optional)
+    match /interview_questions/{docId} {
+      allow read: if isSignedIn();
+      allow write: if isAdmin();
+    }
+
+    // Per-interview docs
+    match /interviews/{interviewId} {
+      // Read: any signed-in user or admin
+      allow read: if isAdmin() || isSignedIn();
+
+      // Create: admin or owner (owner set via `userId` in request)
+      allow create: if isAdmin() || (isSignedIn() && request.resource.data.userId == request.auth.uid);
+
+      // Update/delete: admin only
+      allow update: if isAdmin();
+      allow delete: if isAdmin();
+
+      // ---- Subcollection: questions ----
+      match /questions/{questionId} {
+        allow read: if isSignedIn();
+        allow create, update, delete: if isAdmin();
+      }
+
+      // ---- Subcollection: responses ----
+      match /responses/{responseId} {
+        // Read: admin or the owner of the response
+        allow read: if isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
+
+        // Create: must be signed in; userId must match auth; interviewId must match parent
+        allow create: if isSignedIn()
+          && request.resource.data.userId == request.auth.uid
+          && request.resource.data.interviewId == interviewId;
+
+        // Update/delete: admin only (keep answers immutable)
+        allow update, delete: if isAdmin();
+      }
+    }
+
+    // ---------- Generic fallback: deny everything else ----------
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
