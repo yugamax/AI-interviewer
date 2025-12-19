@@ -40,7 +40,7 @@ export default function Home() {
   // Cooldown for suspicious detection
   const cooldownRef = useRef<number>(0);
   const COOLDOWN_MS = 2000; // 2 seconds
-  const BLINK_NO_DETECT_MS = 10000; // Non-blinking time limit (20 seconds)
+  const BLINK_NO_DETECT_MS = 90000; // Non-blinking time limit (90 seconds)
   const GRACE_PERIOD_MS = 5000; // 5 seconds grace period after interview starts
   const [user, setUser] = useState<User | null>(null);
   const videoRef = useRef<HTMLVideoElement>(null);

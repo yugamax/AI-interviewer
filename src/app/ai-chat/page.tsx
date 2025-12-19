@@ -17,8 +17,7 @@ import {
   getDocs,
 } from "firebase/firestore";
 
-const BACKEND_WS_BASE = process.env.NEXT_PUBLIC_BACKEND_WS_BASE ||
-  "wss://yugamax-talking-ai.hf.space";
+const BACKEND_WS_BASE = process.env.NEXT_PUBLIC_BACKEND_WS_BASE;
 
 export default function AIChatPage() {
   const [user, setUser] = useState<any>(null);
@@ -113,6 +112,15 @@ export default function AIChatPage() {
     }
     setResult(null);
     setShowInterview(true);
+    setStatus("Requesting camera permission...");
+    const cameraOk = await startCamera();
+    if (!cameraOk) {
+      alert("Camera permission required to start the interview.");
+      setStatus("");
+      setShowInterview(false);
+      return;
+    }
+    setStatus("Camera ready. Connecting...");
     const idToken = await auth.currentUser!.getIdToken(true);
     const params = new URLSearchParams({ idToken, interviewId: id });
     const url = `${BACKEND_WS_BASE}/groqspeaks?${params.toString()}`;
@@ -125,7 +133,6 @@ export default function AIChatPage() {
       pushLog("User WebSocket open");
       setStatus("Connected. Wait for the first question, then record your answer.");
       setWsConnected(true);
-      startCamera();
     };
 
     ws.onmessage = (ev) => {
@@ -284,7 +291,7 @@ export default function AIChatPage() {
   }, [messages]);
 
   // ---------- Camera + Face Detection ----------
-  async function startCamera() {
+  async function startCamera(): Promise<boolean> {
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "user" }, audio: false });
       if (videoRef.current) {
@@ -319,16 +326,18 @@ export default function AIChatPage() {
             } catch (e) {
               // detection error
             }
-          }, 600);
+            }, 5000);
         } catch (e) {
           setFaceDetectionSupported(false);
         }
       } else {
         setFaceDetectionSupported(false);
       }
+      return true;
     } catch (err) {
       pushLog("Camera access error: " + String(err));
       setFaceDetectionSupported(false);
+      return false;
     }
   }
 
