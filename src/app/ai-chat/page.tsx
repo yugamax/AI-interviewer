@@ -81,6 +81,16 @@ export default function AIChatPage() {
 
   async function interviewIdExists(id: string) {
     try {
+      // Debug: log current auth state to help diagnose permission issues
+      try {
+        pushLog('[debug] Current user uid: ' + (auth.currentUser ? auth.currentUser.uid : 'null'));
+        if (auth.currentUser) {
+          const token = await auth.currentUser.getIdToken();
+          pushLog('[debug] Current idToken length: ' + String(token ? token.length : '0'));
+        }
+      } catch (e) {
+        pushLog('[debug] Error fetching idToken: ' + String(e));
+      }
       const docRef = doc(db, "interviews", id);
       const snap = await getDoc(docRef);
       if (snap.exists()) return true;
@@ -88,7 +98,8 @@ export default function AIChatPage() {
       const qs = await getDocs(q);
       return qs.size > 0;
     } catch (err) {
-      console.error(err);
+      console.error('interviewIdExists error:', err);
+      pushLog('[error] interviewIdExists: ' + String((err as any).message || err));
       return false;
     }
   }
